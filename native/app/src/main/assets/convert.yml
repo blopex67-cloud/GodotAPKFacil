@@ -1,0 +1,111 @@
+name: Convertir proyecto Godot a APK
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Etiqueta temporal del trabajo
+        required: true
+        type: string
+  schedule:
+    - cron: '*/5 * * * *'
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Descargar ZIP temporal público
+        env:
+          TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          tag=os.environ['TAG']; repo=os.environ['REPO']
+          req=urllib.request.Request(f'https://api.github.com/repos/{repo}/releases/tags/{tag}', headers={'Accept':'application/vnd.github+json'})
+          r=json.load(urllib.request.urlopen(req))
+          a=next((x for x in r['assets'] if x['name']=='project.zip'),None)
+          if not a: raise SystemExit('No está el ZIP de origen')
+          urllib.request.urlretrieve(a['browser_download_url'],'project.zip')
+          PY
+      - name: Validar y extraer ZIP
+        run: |
+          python3 - <<'PY'
+          import zipfile, pathlib
+          z=zipfile.ZipFile('project.zip'); dst=pathlib.Path('project').resolve(); dst.mkdir()
+          infos=z.infolist()
+          if len(infos)>50000 or sum(x.file_size for x in infos)>2*1024**3: raise SystemExit('ZIP excede límites')
+          for x in infos:
+            p=(dst/x.filename).resolve()
+            if not p.is_relative_to(dst) or (x.external_attr>>16)&0o170000==0o120000: raise SystemExit('Ruta o enlace inseguro en ZIP')
+          z.extractall(dst)
+          found=list(dst.rglob('project.godot'))
+          if len(found)!=1: raise SystemExit('El ZIP debe contener exactamente un project.godot')
+          print(found[0].parent.relative_to(pathlib.Path.cwd()),file=open('godot-project-dir.txt','w'))
+          PY
+      - name: Exportar APK en runner efímero, sin red ni token
+        run: |
+          mkdir -p output
+          PROJECT_REL="$(cat godot-project-dir.txt)"
+          docker run --rm --network=none --memory=6g --cpus=2 --pids-limit=512 --tmpfs /tmp:rw,nosuid,size=1g \
+            -e PROJECT_REL="$PROJECT_REL" -v "$GITHUB_WORKSPACE:/workspace:rw" -w /workspace \
+            barichello/godot-ci:4.4.1 sh -lc '
+              mkdir -p ~/.local/share/godot/export_templates/ ~/.config/
+              mv /root/.config/godot ~/.config/godot 2>/dev/null || true
+              mv /root/.local/share/godot/export_templates/4.4.1.stable ~/.local/share/godot/export_templates/4.4.1.stable 2>/dev/null || true
+              godot --headless --path "/workspace/$PROJECT_REL" --export-debug Android /workspace/output/project.apk
+            '
+          test -s output/project.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: godot-apk
+          path: output/project.apk
+          retention-days: 1
+  publish:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: godot-apk
+          path: output
+      - name: Adjuntar APK al enlace temporal y borrar ZIP fuente
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release upload "$TAG" output/project.apk --repo "$GITHUB_REPOSITORY" --clobber
+          RID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id)
+          AID=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RID/assets" --jq '.[] | select(.name=="project.zip") | .id')
+          if [ -n "$AID" ]; then gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$AID"; fi
+  cleanup:
+    if: always()
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Borrar ZIP de compilaciones fallidas y APK con más de 10 minutos
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, datetime
+          repo=os.environ['GITHUB_REPOSITORY']
+          raw=subprocess.check_output(['gh','api',f'repos/{repo}/releases?per_page=100'],text=True)
+          now=datetime.datetime.now(datetime.timezone.utc)
+          for r in json.loads(raw):
+            if not r['tag_name'].startswith('godot-job-'): continue
+            apk=next((a for a in r['assets'] if a['name']=='project.apk'),None)
+            if apk:
+              created=datetime.datetime.fromisoformat(apk['created_at'].replace('Z','+00:00'))
+              if (now-created).total_seconds()>600:
+                subprocess.run(['gh','api','--method','DELETE',f"repos/{repo}/releases/{r['id']}"],check=False)
+            elif (now-datetime.datetime.fromisoformat(r['created_at'].replace('Z','+00:00'))).total_seconds()>3600:
+              subprocess.run(['gh','api','--method','DELETE',f"repos/{repo}/releases/{r['id']}"],check=False)
+          PY
